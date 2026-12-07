@@ -1,0 +1,222 @@
+__id__ = "travma_mic"
+__name__ = "travma_mic"
+__description__ = "Записывает голосовые сообщения через профиль камеры (CAMCORDER) с битрейтом Opus до 320 кбит/с, сохраняя штатный интерфейс"
+__author__ = "travma"
+__version__ = "1.0.0"
+__min_version__ = "11.9.0"
+
+import os
+import shutil
+from base_plugin import BasePlugin, MethodHook
+from hook_utils import find_class
+from ui.settings import Header, Switch, Selector, Text
+from ui.bulletin import BulletinHelper
+from android_utils import run_on_ui_thread
+
+SOURCES = {
+    0: ("CAMCORDER (Камера — объёмный звук)", 5),
+    1: ("MIC (Чистый диктофонный микрофон)", 1),
+    2: ("UNPROCESSED (Сырой сигнал без обработки)", 9),
+    3: ("VOICE_RECOGNITION (Распознавание речи)", 6),
+}
+
+BITRATES = {
+    0: ("320 кбит/с (Максимум)", 320000),
+    1: ("192 кбит/с (Студийный)", 192000),
+    2: ("128 кбит/с (Высокий)", 128000),
+    3: ("64 кбит/с (Сбалансированный)", 64000),
+}
+
+CHANNEL_MODES = {
+    0: ("Авто (Стерео с откатом на Моно)", 0),
+    1: ("Только Стерео (2 канала)", 2),
+    2: ("Только Моно (1 канал)", 1),
+}
+
+class HQRecorderManager:
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.recorder = None
+        self.temp_path = self._resolve_cache_path()
+
+    def _resolve_cache_path(self):
+        try:
+            app_loader = find_class("org.telegram.messenger.ApplicationLoader")
+            if app_loader and app_loader.applicationContext:
+                cache_dir = str(app_loader.applicationContext.getCacheDir().getAbsolutePath())
+                return os.path.join(cache_dir, "travma_mic_temp.ogg")
+        except Exception:
+            pass
+        return "/data/user/0/com.exteragram.messenger/cache/travma_mic_temp.ogg"
+
+    def _init_recorder(self, src, channels, bitrate):
+        mr_cls = find_class("android.media.MediaRecorder")
+        mr = mr_cls()
+        mr.setAudioSource(src)
+        # 11 = MediaRecorder.OutputFormat.OGG, 7 = MediaRecorder.AudioEncoder.OPUS (Android 10+)
+        mr.setOutputFormat(11)
+        mr.setAudioEncoder(7)
+        mr.setAudioChannels(channels)
+        mr.setAudioSamplingRate(48000)
+        mr.setAudioEncodingBitRate(bitrate)
+        mr.setOutputFile(self.temp_path)
+        mr.prepare()
+        mr.start()
+        return mr
+
+    def start(self):
+        self.stop(discard=True)
+        mode_idx = self.plugin.get_setting("source_mode", 0)
+        src = SOURCES.get(mode_idx, ("", 5))[1]
+
+        br_idx = self.plugin.get_setting("bitrate_mode", 0)
+        bitrate = BITRATES.get(br_idx, ("", 320000))[1]
+
+        ch_idx = self.plugin.get_setting("channel_mode", 0)
+        ch_pref = CHANNEL_MODES.get(ch_idx, ("", 0))[1]
+
+        attempts = [2, 1] if ch_pref == 0 else [ch_pref]
+        last_err = None
+
+        for ch in attempts:
+            try:
+                self.recorder = self._init_recorder(src, ch, bitrate)
+                ch_label = "Стерео" if ch == 2 else "Моно"
+                msg = f"Активен: src={src}, {ch_label}, {bitrate // 1000} кбит/с"
+                self.plugin.last_status = msg
+                if self.plugin.get_setting("debug_toast", False):
+                    run_on_ui_thread(lambda: BulletinHelper.show_info(f"🔴 travma_mic ({ch_label}, {bitrate // 1000} кбит/с)"))
+                return
+            except Exception as e:
+                last_err = e
+                self.stop(discard=True)
+
+        err_msg = f"Ошибка старта записи: {last_err}"
+        self.plugin.last_status = err_msg
+        if self.plugin.get_setting("debug_toast", False):
+            run_on_ui_thread(lambda: BulletinHelper.show_error(err_msg))
+
+    def stop(self, discard=False):
+        if self.recorder is not None:
+            try:
+                self.recorder.stop()
+            except Exception:
+                pass
+            try:
+                self.recorder.release()
+            except Exception:
+                pass
+            self.recorder = None
+
+        if discard and self.temp_path and os.path.exists(self.temp_path):
+            try:
+                os.remove(self.temp_path)
+            except Exception:
+                pass
+
+class StartV2Hook(MethodHook):
+    def __init__(self, manager):
+        self.manager = manager
+
+    def after_hooked_method(self, param):
+        if self.manager.plugin.get_setting("enabled", True):
+            self.manager.start()
+
+class StopV2Hook(MethodHook):
+    def __init__(self, manager):
+        self.manager = manager
+
+    def before_hooked_method(self, param):
+        action = param.args[0] if len(param.args) > 0 else 2
+        self.manager.stop(discard=(action != 1))
+
+class UpdateDocHook(MethodHook):
+    def __init__(self, manager):
+        self.manager = manager
+
+    def before_hooked_method(self, param):
+        if not self.manager.plugin.get_setting("enabled", True):
+            return
+        try:
+            self.manager.stop(discard=False)
+            temp_path = self.manager.temp_path
+            if len(param.args) > 0 and param.args[0] is not None and temp_path and os.path.exists(temp_path):
+                hq_size = os.path.getsize(temp_path)
+                if hq_size > 500:
+                    tg_file_path = str(param.args[0].getAbsolutePath())
+                    shutil.copyfile(temp_path, tg_file_path)
+                    os.remove(temp_path)
+                    msg = f"Готово (последний файл: {hq_size // 1024} КБ)"
+                    self.manager.plugin.last_status = msg
+                    if self.manager.plugin.get_setting("debug_toast", False):
+                        run_on_ui_thread(lambda: BulletinHelper.show_info(f"✅ Подменено travma_mic ({hq_size // 1024} КБ)"))
+        except Exception as e:
+            err_msg = f"Ошибка подмены: {e}"
+            self.manager.plugin.last_status = err_msg
+            if self.manager.plugin.get_setting("debug_toast", False):
+                run_on_ui_thread(lambda: BulletinHelper.show_error(err_msg))
+
+class TravmaMicPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.hooks = []
+        self.last_status = "Готов к работе"
+        self.manager = HQRecorderManager(self)
+        try:
+            mc_cls = find_class("org.telegram.messenger.MediaController")
+            if mc_cls and hasattr(self, "hook_all_methods"):
+                for method_name, hook_obj in (
+                    ("startRecordingV2", StartV2Hook(self.manager)),
+                    ("stopRecordingV2", StopV2Hook(self.manager)),
+                    ("updateAudioRecorderV2Document", UpdateDocHook(self.manager)),
+                ):
+                    h = self.hook_all_methods(mc_cls, method_name, hook_obj)
+                    if h:
+                        self.hooks.extend(h)
+                self.last_status = f"Активен (хуков V2: {len(self.hooks)})"
+        except Exception as e:
+            self.last_status = f"Ошибка инициализации: {e}"
+
+    def on_plugin_unload(self):
+        self.manager.stop(discard=True)
+        for h in self.hooks:
+            try:
+                self.unhook_method(h)
+            except Exception:
+                pass
+        self.hooks.clear()
+
+    def create_settings(self):
+        return [
+            Header(text="Статус"),
+            Text(text=f"Состояние: {self.last_status}"),
+            Switch(
+                key="debug_toast",
+                text="Показывать уведомления о записи",
+                default=False,
+                subtext="Всплывающие плашки при старте и подмене файла"
+            ),
+            Header(text="Настройки HQ-записи"),
+            Switch(
+                key="enabled",
+                text="Включить улучшение звука ГС",
+                default=True
+            ),
+            Selector(
+                key="source_mode",
+                text="Источник микрофона",
+                default=0,
+                items=[item[0] for item in SOURCES.values()]
+            ),
+            Selector(
+                key="channel_mode",
+                text="Режим каналов",
+                default=0,
+                items=[item[0] for item in CHANNEL_MODES.values()]
+            ),
+            Selector(
+                key="bitrate_mode",
+                text="Битрейт Opus",
+                default=0,
+                items=[item[0] for item in BITRATES.values()]
+            )
+        ]
